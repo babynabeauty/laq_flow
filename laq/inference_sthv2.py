@@ -180,4 +180,3 @@ with open(unshuffled_jsonl, 'w') as file:
         for elem in entry:
             file.write(json.dumps(elem) + '\n')
         cnt += 1
-

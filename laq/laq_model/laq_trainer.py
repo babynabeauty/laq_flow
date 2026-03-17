@@ -11,6 +11,7 @@ from torch import nn
 from torch.utils.data import Dataset, DataLoader, random_split
 from torchvision.utils import make_grid, save_image
 
+import numpy as np
 import torchvision.transforms as T
 
 from laq_model.optimizer import get_optimizer
@@ -24,6 +25,21 @@ from laq_model.data import ImageVideoDataset
 from accelerate import Accelerator, DistributedDataParallelKwargs
 
 from einops import rearrange
+
+
+def flow_to_rgb(flow):
+    """Convert a (2, H, W) flow tensor (values in [-1, 1]) to (3, H, W) RGB."""
+    flow_np = flow.detach().cpu().float().numpy()
+    u, v = flow_np[0], flow_np[1]
+    mag = np.sqrt(u ** 2 + v ** 2)
+    angle = np.arctan2(v, u)
+    hsv_h = (angle + np.pi) / (2 * np.pi)
+    hsv_s = np.ones_like(mag)
+    hsv_v = np.clip(mag / (mag.max() + 1e-8), 0, 1)
+    hsv = np.stack([hsv_h, hsv_s, hsv_v], axis=-1)
+    from matplotlib.colors import hsv_to_rgb
+    rgb = hsv_to_rgb(hsv)
+    return torch.from_numpy(rgb.transpose(2, 0, 1)).float()
 
 
 def exists(val):
@@ -55,7 +71,9 @@ class LAQTrainer(nn.Module):
         *,
         num_train_steps,
         batch_size,
-        folder,
+        folder = '',
+        dataset = None,
+        flow_mode = False,
         traj_info=None,
         train_on_images = False,
         lr = 3e-4,
@@ -113,10 +131,12 @@ class LAQTrainer(nn.Module):
 
         # create dataset
         self.train_on_images = train_on_images
-        
-        
-        # sthv2 training
-        self.ds = ImageVideoDataset(folder, image_size, offset=offsets)
+        self.flow_mode = flow_mode
+
+        if dataset is not None:
+            self.ds = dataset
+        else:
+            self.ds = ImageVideoDataset(folder, image_size, offset=offsets)
 
         self.valid_ds = self.ds
 
@@ -125,9 +145,9 @@ class LAQTrainer(nn.Module):
             self.ds,
             batch_size = batch_size,
             shuffle=True,
-            num_workers=4,  # or more depending on your CPU cores
+            num_workers=0,  # or more depending on your CPU cores
             pin_memory=True,  # Helps with faster data transfer to GPU
-            prefetch_factor=2,
+            # prefetch_factor=2,
             )
 
         self.valid_dl = DataLoader(
@@ -283,9 +303,19 @@ class LAQTrainer(nn.Module):
                 recons = model(valid_data, return_recons_only = True)
 
 
-                if self.train_on_images:
+                if self.flow_mode:
+                    vis_list = []
+                    first_flow = valid_data[:, :, 0]   # (B, 2, H, W)
+                    target_flow = valid_data[:, :, -1]  # (B, 2, H, W)
+                    for b_idx in range(first_flow.shape[0]):
+                        vis_list.append(flow_to_rgb(first_flow[b_idx]))
+                        vis_list.append(flow_to_rgb(target_flow[b_idx]))
+                        vis_list.append(flow_to_rgb(recons[b_idx]))
+                    grid = make_grid(vis_list, nrow=3, normalize=False)
+                    logs['reconstructions'] = grid
+                    save_image(grid, str(self.results_folder / f'{filename}.png'))
+                elif self.train_on_images:
                     imgs_and_recons = torch.stack((valid_data, recons), dim = 0)
-                    # imgs_and_recons = torch.stack((valid_data, recons), dim = 0)
                     imgs_and_recons = rearrange(imgs_and_recons, 'r b ... -> (b r) ...')
 
                     imgs_and_recons = imgs_and_recons.detach().cpu().float().clamp(0., 1.)
@@ -294,9 +324,7 @@ class LAQTrainer(nn.Module):
                     logs['reconstructions'] = grid
                     save_image(grid, str(self.results_folder / f'{filename}.png'))
                 else:
-                    # imgs_and_recons = torch.stack((valid_data[:,:,0],valid_data[:,:,-1], recons, recons+valid_data[:,:,0]), dim = 0)
                     imgs_and_recons = torch.stack((valid_data[:,:,0],valid_data[:,:,-1], recons), dim = 0)
-                    # imgs_and_recons = torch.stack((valid_data, recons), dim = 0)
                     imgs_and_recons = rearrange(imgs_and_recons, 'r b ... -> (b r) ...')
 
                     imgs_and_recons = imgs_and_recons.detach().cpu().float().clamp(0., 1.)

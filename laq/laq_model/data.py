@@ -44,38 +44,65 @@ class ImageVideoDataset(Dataset):
             T.Resize(image_size),
             T.ToTensor(),
         ])
+        self.max_retries = 20
 
 
     def __len__(self):
         return len(self.folder_list) ## length of folder list is not exact number of frames; TODO: change this to actual number of frames
     
-    def __getitem__(self, index):
-        try :
-            offset = self.offset
-            
-            folder = self.folder_list[index]
-            img_list = os.listdir(os.path.join(self.folder, folder))
+    def _frame_number(self, name):
+        stem = os.path.splitext(name)[0]
+        if not stem.startswith("img_"):
+            return None
+        suffix = stem[4:]
+        return int(suffix) if suffix.isdigit() else None
 
-            img_list = sorted(img_list, key=lambda x: int(x.split('.')[0][4:]))
-            ## pick random frame 
-            first_frame_idx = random.randint(0, len(img_list)-1)
-            first_frame_idx = min(first_frame_idx, len(img_list)-1)
-            second_frame_idx = min(first_frame_idx + offset, len(img_list)-1)
-            
-            first_path = os.path.join(self.folder, folder, img_list[first_frame_idx])
-            second_path = os.path.join(self.folder, folder, img_list[second_frame_idx])
-                    
-            img = Image.open(first_path)
-            next_img = Image.open(second_path)
-            
-            transform_img = self.transform(img).unsqueeze(1)
-            next_transform_img = self.transform(next_img).unsqueeze(1)
-            
-            cat_img = torch.cat([transform_img, next_transform_img], dim=1)
-            return cat_img
-        except :
-            print("error", index)
-            if index < self.__len__() - 1:
-                return self.__getitem__(index + 1)
-            else:
-                return self.__getitem__(random.randint(0, self.__len__() - 1))
+    def _list_frame_files(self, episode_dir):
+        files = []
+        for name in os.listdir(episode_dir):
+            frame_num = self._frame_number(name)
+            if frame_num is None:
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in {".jpg", ".jpeg", ".png"}:
+                continue
+            files.append((frame_num, name))
+        files.sort(key=lambda x: x[0])
+        return [name for _, name in files]
+
+    def __getitem__(self, index):
+        dataset_len = self.__len__()
+        if dataset_len == 0:
+            raise RuntimeError(f"No episode folders found in {self.folder}")
+
+        last_exc = None
+        cur_index = index % dataset_len
+
+        for _ in range(self.max_retries):
+            try:
+                folder = self.folder_list[cur_index]
+                episode_dir = os.path.join(self.folder, folder)
+                img_list = self._list_frame_files(episode_dir)
+                if len(img_list) < 2:
+                    raise RuntimeError(f"Not enough valid frames in {episode_dir}")
+
+                first_frame_idx = random.randint(0, len(img_list) - 1)
+                second_frame_idx = min(first_frame_idx + self.offset, len(img_list) - 1)
+
+                first_path = os.path.join(episode_dir, img_list[first_frame_idx])
+                second_path = os.path.join(episode_dir, img_list[second_frame_idx])
+
+                with Image.open(first_path) as img:
+                    transform_img = self.transform(img).unsqueeze(1)
+                with Image.open(second_path) as next_img:
+                    next_transform_img = self.transform(next_img).unsqueeze(1)
+
+                return torch.cat([transform_img, next_transform_img], dim=1)
+            except Exception as exc:
+                last_exc = exc
+                cur_index = random.randint(0, dataset_len - 1)
+
+        raise RuntimeError(
+            f"Failed to fetch a valid sample after {self.max_retries} retries. "
+            f"Last error: {last_exc}"
+        ) from last_exc

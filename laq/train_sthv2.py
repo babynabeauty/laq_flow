@@ -19,9 +19,9 @@ laq = LatentActionQuantization(
 
 trainer = LAQTrainer(
     laq,
-    folder = '',
+    folder = '/data/shared_workspace/zhangjunhao/OpenDataLab___sthv2/raw/sthv2/sthv2/rawframes',
     offsets = 30,
-    batch_size = 64,
+    batch_size = 1,
     grad_accum_every = 1,
     train_on_images = False, 
     use_ema = False,          
@@ -33,4 +33,3 @@ trainer = LAQTrainer(
 )
 
 trainer.train()        
-
