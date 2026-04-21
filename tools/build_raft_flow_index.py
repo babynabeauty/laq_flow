@@ -48,6 +48,11 @@ def main():
         "--resize", type=int, nargs=2, default=None, metavar=("H", "W"),
         help="Resize images to (H, W) before computing flow.",
     )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="If flow_{i:09d}.npy already exists, skip RAFT and reuse it (for interrupted runs).",
+    )
     args = parser.parse_args()
 
     input_index = Path(args.input_index)
@@ -65,12 +70,39 @@ def main():
         for line in f:
             rows.append(json.loads(line))
 
+    if args.resume:
+        n_glob = len(list(flow_dir.glob("flow_*.npy")))
+        print(
+            f"[resume] flow_dir={flow_dir.resolve()} | "
+            f"existing flow_*.npy: {n_glob} | index rows: {len(rows)}. "
+            "tqdm always shows 1..N; reused rows are fast, new rows run RAFT (~seconds/it)."
+        )
+
     skipped = 0
     written = 0
+    reused = 0
     with output_index.open("w") as fout:
         for i, row in enumerate(tqdm(rows, desc="Building RAFT flow")):
             img_t = row["img_t"]
             img_tp1 = row["img_tp1"]
+            flow_path = flow_dir / f"flow_{i:09d}.npy"
+            if args.resume and flow_path.is_file():
+                try:
+                    arr = np.load(flow_path)
+                    ok = False
+                    if arr.ndim == 3:
+                        if arr.shape[-1] == 2:
+                            ok = True
+                        elif arr.shape[0] == 2:
+                            ok = True
+                    if ok:
+                        row[args.flow_key] = str(flow_path.resolve())
+                        fout.write(json.dumps(row) + "\n")
+                        written += 1
+                        reused += 1
+                        continue
+                except (OSError, ValueError):
+                    pass
             try:
                 flow = predict_flow(model, img_t, img_tp1, device=device,
                                     resize=args.resize)
@@ -78,13 +110,12 @@ def main():
                 tqdm.write(f"[SKIP] row {i}: {exc}")
                 skipped += 1
                 continue
-            flow_path = flow_dir / f"flow_{i:09d}.npy"
             np.save(flow_path, flow)
-            row[args.flow_key] = str(flow_path)
+            row[args.flow_key] = str(flow_path.resolve())
             fout.write(json.dumps(row) + "\n")
             written += 1
 
-    print(f"Done. Wrote {written} rows to: {output_index} (skipped {skipped})")
+    print(f"Done. Wrote {written} rows to: {output_index} (skipped {skipped}, reused_existing {reused})")
     print(f"Flow files at: {flow_dir}")
 
 

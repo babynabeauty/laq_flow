@@ -1,8 +1,4 @@
-"""Export mini-data directly from LIBERO zarr datasets.
-
-Usage:
-  python data/libero/export_from_zarr.py --num_episodes 50 --max_steps 64 --seed 42
-"""
+"""Export frame pairs from zarr datasets for flow training/indexing."""
 
 import argparse
 import json
@@ -17,13 +13,10 @@ try:
 except ImportError as exc:
     raise ImportError("Please install zarr first: pip install zarr") from exc
 
-
-DEFAULT_DATASET_DIRS = [
-    "/data1/shared_workspace/zhangshiqi/dataset/libero/datasets/libero_10",
-    "/data1/shared_workspace/zhangshiqi/dataset/libero/datasets/libero_90"
-]
-DEFAULT_OUT_ROOT = "/data1/workspace/zhangshiqi/LAPA/data/mini_libero"
-DEFAULT_CAMERA_KEY = "obs.agentview_rgb"
+DEFAULT_DATASET_DIRS = ["/data/shared_workspace/zhangshiqi/dataset/RoboTwin/zarr"]
+DEFAULT_OUT_ROOT = "data/shared_workspace/zhangshiqi/uwm_motion_data/laq/data/robotwin/stride_8"
+DEFAULT_CAMERA_KEY = "obs.head_camera"
+DEFAULT_TASK_CONFIG = "/data/workspace/zhangshiqi/uwm_motion/configs/task_lists/robotwin_files.json"
 
 
 def save_img(arr: np.ndarray, path: Path) -> None:
@@ -36,10 +29,36 @@ def discover_zarr_roots(dataset_dirs: List[str]) -> List[Path]:
         ds_path = Path(ds)
         if not ds_path.exists():
             continue
+        if ds_path.is_dir() and ds_path.suffix == ".zarr":
+            roots.append(ds_path)
+            continue
         for p in sorted(ds_path.iterdir()):
-            if p.is_dir() and p.name.endswith(".zarr"):
-                if p.name.endwith(".")
+            if p.is_dir() and p.suffix == ".zarr":
                 roots.append(p)
+    return roots
+
+
+def load_zarrs_from_task_config(
+    config_path: str,
+    enabled_only: bool,
+    include_tasks: List[str],
+) -> List[Path]:
+    config = json.loads(Path(config_path).read_text())
+    include = set(include_tasks or [])
+    roots: List[Path] = []
+    for item in config.get("items", []):
+        task = item.get("task", "")
+        enabled = bool(item.get("enabled", False))
+        if enabled_only and not enabled:
+            continue
+        if include and task not in include:
+            continue
+        zarr_path = item.get("zarr")
+        if not zarr_path:
+            continue
+        p = Path(zarr_path)
+        if p.exists():
+            roots.append(p)
     return roots
 
 
@@ -55,25 +74,37 @@ def main() -> None:
     parser.add_argument("--out_root", type=str, default=DEFAULT_OUT_ROOT)
     parser.add_argument("--dataset_dirs", nargs="+", default=DEFAULT_DATASET_DIRS)
     parser.add_argument("--camera_key", type=str, default=DEFAULT_CAMERA_KEY)
-    parser.add_argument("--num_episodes", type=int, default=30)
+    parser.add_argument("--num_episodes", type=int, default=1000000)
     parser.add_argument("--max_steps", type=int, default=80)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--frame_stride", type=int, default=1)
+    parser.add_argument("--task_config", type=str, default="")
+    parser.add_argument("--enabled_only", action="store_true")
+    parser.add_argument("--task_names", nargs="+", default=[])
     args = parser.parse_args()
 
     rng = np.random.default_rng(args.seed)
     out_root = Path(args.out_root)
     (out_root / "episodes").mkdir(parents=True, exist_ok=True)
     index_path = out_root / "index.jsonl"
-    import ipdb
-    ipdb.set_trace()
-    zarr_roots = discover_zarr_roots(args.dataset_dirs)
+
+    zarr_roots: List[Path] = []
+    if args.task_config:
+        zarr_roots = load_zarrs_from_task_config(
+            config_path=args.task_config,
+            enabled_only=args.enabled_only,
+            include_tasks=args.task_names,
+        )
+    else:
+        zarr_roots = discover_zarr_roots(args.dataset_dirs)
+
     if not zarr_roots:
-        raise FileNotFoundError("No .zarr directories found under dataset_dirs")
+        raise FileNotFoundError("No zarr found from task_config/dataset_dirs")
+
     print("Detected zarr roots:")
     for zr in zarr_roots:
         print(f"  - {zr}")
-
+    import ipdb;ipdb.set_trace()
     all_episodes = []
     for zr in zarr_roots:
         for local_ep_id, (start, end) in enumerate(load_episode_ranges(zr)):
@@ -81,14 +112,15 @@ def main() -> None:
                 all_episodes.append((zr, local_ep_id, start, end))
 
     if not all_episodes:
-        raise RuntimeError("No valid episodes (len >= 2) found in discovered zarrs")
+        raise RuntimeError("No valid episodes (len >= 2) found in selected zarrs")
 
     rng.shuffle(all_episodes)
     chosen = all_episodes[: min(args.num_episodes, len(all_episodes))]
     total_episodes = len(all_episodes)
     selected_episodes = len(chosen)
 
-    with open(index_path, "w") as f_index:
+    exported_episodes = 0
+    with index_path.open("w") as f_index:
         for out_ep_id, (zr, src_ep_id, start, end) in enumerate(chosen):
             z = zarr.open(str(zr), mode="r")
             data_grp = z["data"]
@@ -97,9 +129,9 @@ def main() -> None:
 
             camera_arr = data_grp[args.camera_key]
             action_arr = data_grp["action"]
-
             frame_indices = np.arange(start, end, args.frame_stride, dtype=np.int64)
-            frame_indices = frame_indices[: args.max_steps]
+            if args.max_steps > 0:
+                frame_indices = frame_indices[: args.max_steps]
             if frame_indices.size < 2:
                 continue
 
@@ -141,7 +173,7 @@ def main() -> None:
                 "frame_stride": int(args.frame_stride),
                 "flow_latent_key": flow_key,
             }
-            with open(ep_dir / "episode_meta.json", "w") as f:
+            with (ep_dir / "episode_meta.json").open("w") as f:
                 json.dump(meta, f, indent=2)
 
             for t in range(frames.shape[0] - 1):
@@ -157,11 +189,13 @@ def main() -> None:
                 if flow_key is not None:
                     row["flow_latent_t"] = str(ep_dir / "flow_latent.npy")
                 f_index.write(json.dumps(row) + "\n")
+            exported_episodes += 1
 
     print(f"Done. mini-data at: {out_root}")
     print(f"Index: {index_path}")
     print(f"Total available episodes: {total_episodes}")
     print(f"Selected episodes for export: {selected_episodes}")
+    print(f"Actually exported episodes: {exported_episodes}")
 
 
 if __name__ == "__main__":

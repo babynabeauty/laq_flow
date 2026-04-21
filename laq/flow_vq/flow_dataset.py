@@ -56,7 +56,11 @@ class FlowDataset(Dataset):
         flow = np.clip(flow, -self.clip_value, self.clip_value) / self.clip_value
 
         flow_t = torch.from_numpy(flow)
-        return {
+        out = {
             "flow": flow_t,
             "flow_path": str(flow_path),
         }
+        if "img_t" in row and "img_tp1" in row:
+            out["img_t_path"] = row["img_t"]
+            out["img_tp1_path"] = row["img_tp1"]
+        return out

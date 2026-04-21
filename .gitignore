@@ -1,6 +1,7 @@
 lapa_checkpoints/*
 __pycache__/
 wandb/*
-data/sthv2
-data/sthv2_data
+data/*
 results/
+.tmp/*
+
